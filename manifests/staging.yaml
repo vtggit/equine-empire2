@@ -1,0 +1,13 @@
+
+
+name: staging
+environment: staging
+database:
+  host: staging-db.example.com
+  port: 5432
+  username: staging_user
+  password: staging_password
+api:
+  port: 3000
+  host: staging.example.com
+

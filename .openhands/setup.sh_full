@@ -1,0 +1,101 @@
+#!/bin/bash
+set -euo pipefail
+
+LOG=/tmp/setup-gh.log
+echo "/workspace/equine-empire/.openhands/setup.sh" > $LOG
+exec > >(tee -a "$LOG") 2>&1
+
+echo "[INFO] Starting setup.sh at $(date)"
+echo "[INFO] UID=$(id -u) USER=$(id -n -u) SHELL=$SHELL HOST=$(hostname)"
+env > /tmp/env.txt
+
+# --- Must be root ---
+if [ "$(id -u)" -ne 0 ]; then
+  echo "[ERROR] This script must run as root. Current UID=$(id -u)."
+  exit 1
+fi
+
+export DEBIAN_FRONTEND=noninteractive
+
+retry() {
+  local n=0 max=6 delay=2
+  until "$@"; do
+    n=$((n+1))
+    if [ "$n" -ge "$max" ]; then
+      echo "[ERROR] Command failed after $n attempts: $*"
+      return 1
+    fi
+    echo "[WARN] Retry $n/$max: $*"
+    sleep "$delay"
+    delay=$((delay*2))
+  done
+}
+
+wait_for_network() {
+  echo "[INFO] Waiting for network DNS resolution..."
+  retry getent hosts deb.debian.org >/dev/null
+  retry getent hosts cli.github.com >/dev/null
+}
+
+wait_for_dpkg() {
+  echo "[INFO] Waiting for dpkg/apt locks to clear (if any)..."
+  # Retry a no-op configure to surface/clear partial configs
+  retry sh -c 'dpkg --configure -a >/dev/null 2>&1 || true'
+}
+
+wait_for_network
+wait_for_dpkg
+
+# 0) Prep
+retry apt-get update -y
+retry apt-get install -y --no-install-recommends curl ca-certificates gnupg
+
+# 1) Install the GitHub CLI key into apt’s keyring dir
+install -d -m 0755 /etc/apt/keyrings
+curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
+  | gpg --dearmor --batch --yes -o /etc/apt/keyrings/githubcli-archive-keyring.gpg
+chmod a+r /etc/apt/keyrings/githubcli-archive-keyring.gpg
+
+# 2) Add the official GitHub CLI repo (use tee, not >)
+echo "[INFO] Adding GitHub CLI APT repo..."
+echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" \
+  | tee /etc/apt/sources.list.d/github-cli.list >/dev/null
+
+# 3) Install/upgrade gh (with repo visibility check and fallback)
+retry apt-get update -y || true
+
+if ! apt-cache policy gh | grep -q 'Candidate:'; then
+  echo "[WARN] 'gh' package not visible via APT. Falling back to .deb install."
+  # Fallback to latest amd64/arm64 .deb (no jq required)
+  ARCH=$(dpkg --print-architecture)
+  case "$ARCH" in
+    amd64|arm64) ;;
+    *) echo "[ERROR] Unsupported architecture for fallback: $ARCH"; exit 1 ;;
+  esac
+  GH_DEB_URL=$(curl -fsSL https://api.github.com/repos/cli/cli/releases/latest \
+    | grep -oE "https://[^\" ]+/gh_[0-9.]+_linux_${ARCH}\.deb" | head -n1)
+  if [ -z "${GH_DEB_URL:-}" ]; then
+    echo "[ERROR] Could not resolve gh .deb URL from GitHub API."
+    exit 1
+  fi
+  echo "[INFO] Downloading: $GH_DEB_URL"
+  curl -fL "$GH_DEB_URL" -o /tmp/gh.deb
+  dpkg -i /tmp/gh.deb || apt-get install -fy
+else
+  retry apt-get install -y gh
+fi
+
+# 4) Install various niceties
+retry apt-get install -y bsdextrautils
+
+# Verify
+echo "[INFO] Verifying gh..."
+if ! command -v gh >/dev/null; then
+  echo "[ERROR] gh not found on PATH after install."
+  echo "[INFO] APT sources:"
+  sed -n '1,200p' /etc/apt/sources.list.d/github-cli.list || true
+  exit 1
+fi
+
+gh --version
+echo "GitHub CLI installation completed successfully."

@@ -1,0 +1,13 @@
+
+
+name: production
+environment: production
+database:
+  host: production-db.example.com
+  port: 5432
+  username: production_user
+  password: production_password
+api:
+  port: 3000
+  host: production.example.com
+
